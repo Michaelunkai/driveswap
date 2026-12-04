@@ -1173,6 +1173,21 @@ fn do_format(c: &Ctx, s: &State) -> Result<(), String> {
     // diskpart first: it needs no WMI (Format-Volume goes through the Storage WMI provider, which fails
     // with "Invalid property" when that provider is damaged). Its exit code is not reliable, its text is.
     let unit = if s.cluster >= 512 { format!(" unit={}", s.cluster) } else { String::new() };
+    let a = if s.cluster >= 16384 { format!(" /A:{}K", s.cluster / 1024) } else if s.cluster >= 512 { format!(" /A:{}", s.cluster) } else { String::new() };
+    if fsn.eq_ignore_ascii_case("ReFS") {
+        // Windows client editions create ReFS only as a Dev Drive (diskpart/plain format: "file system is
+        // incompatible" / "ReFS file system is not supported on this device"): format.com /DevDrv first,
+        // plain ReFS (server editions) second
+        let mut last = String::new();
+        for extra in [" /DevDrv", ""] {
+            let o = Command::new("cmd").args(["/c", &format!("echo.| format {l}: /FS:ReFS /Q /X /Y /V:{}{a}{extra}", s.label)]).output().map_err(|e| e.to_string())?;
+            if o.status.success() && volume_is(c, s) {
+                return wait_mounted(c, 30);
+            }
+            last = String::from_utf8_lossy(&o.stdout).trim().lines().last().unwrap_or("").to_string();
+        }
+        return Err(format!("format failed: {last}"));
+    }
     let script = c.work.join("format.dp");
     let _ = fs::create_dir_all(&c.work);
     fs::write(&script, format!("select volume {l}\r\nformat fs={} label=\"{}\"{unit} quick override\r\n", fsn.to_lowercase(), s.label)).map_err(|e| e.to_string())?;
@@ -1190,7 +1205,6 @@ fn do_format(c: &Ctx, s: &State) -> Result<(), String> {
     if !is_ok {
         say(&format!("  diskpart did not format ({}), using format.com", out.trim().lines().last().unwrap_or("")));
         // format.com takes 512..8192 in bytes and only 16K/32K/64K.. with a K ("/A:4K" = "Invalid parameter")
-        let a = if s.cluster >= 16384 { format!(" /A:{}K", s.cluster / 1024) } else if s.cluster >= 512 { format!(" /A:{}", s.cluster) } else { String::new() };
         let o = Command::new("cmd").args(["/c", &format!("echo.| format {l}: /FS:{fsn} /Q /X /Y /V:{}{a}", s.label)]).output().map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("format failed: {}", String::from_utf8_lossy(&o.stdout)));
@@ -1469,9 +1483,16 @@ fn stage_ventoy(c: &Ctx, s: &mut State) -> Result<(), String> {
     let exe = ventoy_exe()?;
     let l = c.letter;
     let run = |args: &[&str]| ventoy_run(&exe, l, args);
-    let (ok, out) = run(&["/U"]);
+    // /U only works on a disk Ventoy laid out itself (VTOYEFI on THIS disk): without it, go straight to the
+    // fresh install instead of running an update that can only fail and print Ventoy's error text
+    let efi_here = disk::has_vtoyefi(s.disk);
+    let (ok, out) = if efi_here { run(&["/U"]) } else { (false, String::new()) };
     if !ok {
-        say(&format!("  update failed ({}), doing a fresh install", out));
+        if efi_here {
+            say(&format!("  in-place update not possible ({}), doing a fresh install", out.lines().last().unwrap_or("").trim()));
+        } else {
+            say("  no Ventoy EFI partition on this disk yet — fresh Ventoy install");
+        }
         // keep the disk the way it was: same partition style, same filesystem
         let gpt = disk::layout(s.disk).map(|x| x.gpt).unwrap_or(false);
         let fsarg = format!("/FS:{}", fs_name(s).to_uppercase());
