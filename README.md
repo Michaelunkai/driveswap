@@ -27,7 +27,7 @@ hardware allows, without losing a single healthy file.
 | **2 · Format** | Re-creates the file system with the **same type, label and cluster size** (10 s abort window unless `--yes`). Refuses to run unless step 1 is verified. |
 | **2b · Ventoy** | If the drive was a [Ventoy](https://www.ventoy.net) drive (label `Ventoy` / `VTOYEFI` partition) or you pass `--ventoy`, the latest official Ventoy is downloaded once and installed (`/U` update, falling back to a fresh `/I` install). A Ventoy failure never blocks the restore. |
 | **3 · Restore** | Copies everything back with the original **timestamps and attributes** (hidden / read-only / system), recreating empty folders too, then verifies size + time of every file (`--verify` adds a full BLAKE3 content check). |
-| **4 · Cleanup** | Deletes `C:\DriveSwap\<L>` completely, in parallel, and reports the space freed. Refuses unless the restore was verified. |
+| **4 · Cleanup** | The backup is kept inside one growable container file (`C:\DriveSwap\<L>\data.vhdx`, mounted on the `data` folder), so cleanup is detach + delete one file: about a second at any size, with live progress. Plain-folder fallback if the container cannot be made. Refuses unless the restore was verified. |
 
 ### Force-start at any stage
 Put a number **1-5** before (or after) the drive letters and DriveSwap jumps straight to that stage:
@@ -52,7 +52,7 @@ Progress is checkpointed in `C:\DriveSwap\<L>\state.json`. **Run it again at any
 
 ## Install
 
-1. Download **`DriveSwap-Setup-1.1.0.exe`** from the [latest release](https://github.com/Michaelunkai/driveswap/releases/latest) and run it (it asks for Administrator rights).
+1. Download **`DriveSwap-Setup-1.2.0.exe`** from the [latest release](https://github.com/Michaelunkai/driveswap/releases/latest) and run it (it asks for Administrator rights).
 2. Open any terminal and type `driveswap e f` (the installer adds DriveSwap to your `PATH`), or use the *DriveSwap* Start-menu shortcut.
 3. Prefer no installer? Download the portable **`driveswap.exe`** from the same release and run it anywhere.
 
@@ -77,7 +77,7 @@ It will **never** touch the system drive.
 ## Speed
 
 NVMe → NVMe I/O is the limit: ~1.5 GB/s measured with the parallel copier, so roughly **11 minutes per TB, each way**.
-A 1.5 TB drive: ≈ 20 min backup + ≈ 20 min restore + ~1 min format/Ventoy + ~1–2 min cleanup.
+A 1.5 TB drive: ≈ 20 min backup + ≈ 20 min restore + ~1 min format/Ventoy + ~1–2 s cleanup.
 Re-running after the backup is done skips straight to the format.
 
 ## Safety rules baked in
@@ -87,12 +87,17 @@ Re-running after the backup is done skips straight to the format.
 - Never deletes the backup unless the restore is complete **and** verified.
 - Copies go to `*.dswp` temp files and are renamed on success, so an interrupted run never leaves a half-written file that looks complete.
 - Skipped items are written to `C:\DriveSwap\skipped_<L>.txt` so you know exactly what was corrupted.
+- All file I/O uses literal (`\\?\`) paths, so files named `nul`, `con`, `aux.txt`, names ending in a dot or space, and paths longer than 260 characters are backed up and restored like any other file.
+- **Junctions and symbolic links** are recorded and re-created exactly after the restore (they are never created inside the backup folder).
+- Re-running before the format **refreshes** the backup: anything new or changed on the drive since then is copied again (a file counts as "already copied" only if size *and* time match). Once a format has started the drive is never scanned again.
+- If `driveswap.exe` itself sits on the drive being processed, it continues from a copy in `C:\DriveSwap\bin`.
 
 ## Limits (honest)
 
 - exFAT stores times on a **2-second grid**, so a timestamp can come back up to 2 s later than the original. File *content* is byte-identical.
 - Raw rescue mode supports **exFAT** volumes. NTFS / FAT32 drives must be mountable.
 - Creation / access times are not preserved, only last-write time and attributes.
+- NTFS extras are not carried over: permissions (ACLs), alternate data streams, hard-link sharing (each name becomes its own copy), compression/sparse flags.
 - The Ventoy step needs internet the first time (downloads the official release from GitHub) and a drive layout Ventoy accepts.
 - Make sure `C:` has free space for the data you want to keep (checked up front).
 

@@ -1,5 +1,5 @@
 ; DriveSwap installer (Inno Setup 6) - build with:  ISCC installer\driveswap.iss
-#define AppVer "1.1.0"
+#define AppVer "1.2.0"
 [Setup]
 AppId={{6F2B8C1E-4D7A-4E0B-9C55-D21A7B0C3E11}
 AppName=DriveSwap
