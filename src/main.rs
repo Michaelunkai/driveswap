@@ -25,6 +25,7 @@ extern "system" {
     fn GetDiskFreeSpaceExW(p: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn DeviceIoControl(h: isize, code: u32, inp: *const u8, in_len: u32, out: *mut u8, out_len: u32, ret: *mut u32, ov: *mut u8) -> i32;
     fn GetCurrentProcess() -> isize;
+    fn CopyFileExW(src: *const u16, dst: *const u16, prog: *const u8, data: *const u8, cancel: *const i32, flags: u32) -> i32;
 }
 #[link(name = "advapi32")]
 extern "system" {
@@ -131,7 +132,10 @@ fn from_hex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect()
 }
 
-const THREADS: usize = 16;
+/// copy threads (env DS_THREADS overrides, for measuring)
+fn threads() -> usize {
+    std::env::var("DS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+}
 const CHUNK: usize = 16 * 1024 * 1024;
 const TMP_EXT: &str = ".dswp";
 /// Files up to this size are written straight to their final name (no temp file + rename):
@@ -320,7 +324,10 @@ fn start_reporter(p: Arc<Prog>, title: &'static str) -> std::thread::JoinHandle<
     std::thread::spawn(move || {
         let t0 = Instant::now();
         while !p.stop.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(1000));
+            // park instead of sleep: the copier unparks this thread when it is done, so the
+            // copy phase no longer overshoots by up to a second waiting for the reporter
+            std::thread::park_timeout(Duration::from_millis(1000));
+            if p.stop.load(Relaxed) { break; }
             let b = p.bytes.load(Relaxed);
             let el = t0.elapsed().as_secs_f64().max(0.001);
             let rate = b as f64 / el;
@@ -341,10 +348,43 @@ fn start_reporter(p: Arc<Prog>, title: &'static str) -> std::thread::JoinHandle<
     })
 }
 
+/// Copy order: big files first (largest first, they stream), then small files in path order dealt
+/// round-robin over their folders - neighbours on the source are read together while parallel
+/// threads still write into DIFFERENT folders (no fight over one folder index). DS_ORDER=size = old order.
+fn copy_order<T>(v: &mut Vec<T>, rec: fn(&T) -> &FileRec) {
+    if std::env::var("DS_ORDER").map(|o| o == "size").unwrap_or(false) {
+        v.sort_by(|a, b| rec(b).size.cmp(&rec(a).size));
+        return;
+    }
+    let all = std::mem::take(v);
+    let (mut big, mut small): (Vec<T>, Vec<T>) = all.into_iter().partition(|x| rec(x).size > SMALL);
+    big.sort_by(|a, b| rec(b).size.cmp(&rec(a).size));
+    small.sort_by(|a, b| rec(a).rel.cmp(&rec(b).rel));
+    let mut groups: Vec<std::collections::VecDeque<T>> = vec![];
+    let mut last: Option<String> = None;
+    for x in small {
+        let parent = rec(&x).rel.rsplit_once('\\').map(|p| p.0.to_string()).unwrap_or_default();
+        if last.as_deref() != Some(parent.as_str()) {
+            groups.push(Default::default());
+            last = Some(parent);
+        }
+        groups.last_mut().unwrap().push_back(x);
+    }
+    v.extend(big);
+    while !groups.is_empty() {
+        for g in groups.iter_mut() {
+            if let Some(x) = g.pop_front() {
+                v.push(x);
+            }
+        }
+        groups.retain(|g| !g.is_empty());
+    }
+}
+
 fn run_pool<F: Fn(usize) + Sync>(n: usize, f: F) {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..THREADS.min(n.max(1)) {
+        for _ in 0..threads().min(n.max(1)) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Relaxed);
                 if i >= n {
@@ -399,6 +439,35 @@ enum Src {
 struct SrcFile {
     rec: FileRec,
     src: Src,
+}
+
+/// Read small files ahead (into the system file cache) until `stop` is set or 4 GB are cached.
+fn preread(files: &[SrcFile], stop: &AtomicBool) {
+    let cap: u64 = 4 << 30;
+    let got = AtomicU64::new(0);
+    let t0 = Instant::now();
+    run_pool(files.len(), |i| {
+        if stop.load(Relaxed) || got.load(Relaxed) > cap {
+            return;
+        }
+        let f = &files[i];
+        if f.rec.size > SMALL {
+            return;
+        }
+        if let Src::Path(p) = &f.src {
+            use std::os::windows::fs::OpenOptionsExt;
+            if let Ok(mut h) = fs::OpenOptions::new().read(true).custom_flags(F_BACKUP | F_SEQ).open(p) {
+                let mut buf = vec![0u8; f.rec.size as usize];
+                if h.read_exact(&mut buf).is_ok() {
+                    got.fetch_add(f.rec.size, Relaxed);
+                }
+            }
+        }
+    });
+    let n = got.load(Relaxed);
+    if n > 0 && std::env::var("DS_PREREAD_LOG").is_ok() {
+        say(&format!("  read ahead {:.2} GB in {:.2} s while the container was made", n as f64 / 1e9, t0.elapsed().as_secs_f64()));
+    }
 }
 
 fn scan_mounted(root: &Path, files: &mut Vec<SrcFile>, dirs: &mut Vec<DirRec>, links: &mut Vec<LinkRec>, skipped: &mut Vec<String>) {
@@ -507,10 +576,33 @@ fn tmp_of(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// big files through CopyFileExW unbuffered (off by default: measured slower here; env DS_UNBUF=1 turns it on)
+fn unbuffered() -> bool {
+    std::env::var("DS_UNBUF").map(|v| v == "1").unwrap_or(false)
+}
+
 fn copy_file(src: &Src, vol: Option<&exfat::Vol>, size: u64, dst: &Path, prog: &Prog, rec: &FileRec, apply_attrs: bool) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     let small = size <= SMALL;
     let target = if small { dst.to_path_buf() } else { tmp_of(dst) };
+    // big file from a mounted volume: the system copier, unbuffered (no cache-manager double copy, deep I/O
+    // queue); it keeps time + attributes itself. Any failure (busy, WOF, ACL) falls back to the own copier.
+    if !small && unbuffered() {
+        if let Src::Path(p) = src {
+            let _ = fs::remove_file(&target);
+            // COPY_FILE_NO_BUFFERING
+            if unsafe { CopyFileExW(wide(p).as_ptr(), wide(&target).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0x1000) } != 0 {
+                prog.bytes.fetch_add(size, Relaxed);
+                let _ = fs::remove_file(dst);
+                fs::rename(&target, dst)?;
+                if apply_attrs {
+                    set_attrs(dst, rec.attrs);
+                }
+                return Ok(());
+            }
+            let _ = fs::remove_file(&target);
+        }
+    }
     let r = (|| -> io::Result<()> {
         let mut out = match File::create(&target) {
             Ok(f) => f,
@@ -636,6 +728,7 @@ fn copy_all(items: &[(Src, FileRec)], dst_root: &Path, vol: Option<&exfat::Vol>,
         }
     });
     prog.stop.store(true, Relaxed);
+    rep.thread().unpark();
     let _ = rep.join();
     fails.into_inner().unwrap()
 }
@@ -824,7 +917,7 @@ fn container_attach(c: &Ctx) {
     diskpart_run(
         c,
         "atbox.dp",
-        &format!("select vdisk file=\"{}\"\r\nattach vdisk\r\nselect partition 1\r\nassign mount=\"{}\"\r\n", vhd.display(), data.display()),
+        &format!("select vdisk file=\"{}\"\r\nattach vdisk noerr\r\nselect partition 1\r\nassign mount=\"{}\" noerr\r\n", vhd.display(), data.display()),
     );
     for _ in 0..40 {
         if container_mounted(c) {
@@ -842,11 +935,15 @@ fn container_detach(c: &Ctx) {
         return;
     }
     let data = c.work.join("data");
-    diskpart_run(
+    let out = diskpart_run(
         c,
         "rmbox.dp",
-        &format!("select vdisk file=\"{}\"\r\nselect partition 1\r\nremove mount=\"{}\"\r\ndetach vdisk\r\n", vhd.display(), data.display()),
+        &format!("select vdisk file=\"{}\"\r\nselect partition 1\r\nremove mount=\"{}\" noerr\r\ndetach vdisk noerr\r\n", vhd.display(), data.display()),
     );
+    // a container left attached without its mount (killed run): the script above stops at the partition step - detach it alone
+    if !out.contains("successfully detached") {
+        let _ = diskpart_run(c, "rmbox2.dp", &format!("select vdisk file=\"{}\"\r\ndetach vdisk noerr\r\n", vhd.display()));
+    }
 }
 
 /// Count directory entries under `root`, stopping at `cap` (fast: stops early on big drives).
@@ -871,7 +968,9 @@ fn count_upto(root: &Path, cap: usize) -> usize {
 fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
     say("\n[1/5] BACKUP  drive -> C: (corrupted files are skipped)");
     let t0 = Instant::now();
-    if !s.backup_done && !container_file(c).exists() {
+    let want_box = !s.backup_done && !container_file(c).exists();
+    // the container (diskpart: 1-7 s) is made WHILE the drive is scanned, not before it
+    let make_box = || {
         // used space of the drive = upper bound of what is copied
         let drive = PathBuf::from(format!("{}:\\", c.letter));
         let need = capacity(&drive).saturating_sub(free_space(&drive));
@@ -880,10 +979,7 @@ fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
         if need > 0 && (need >= 8 << 30 || count_upto(&drive, 40_000) >= 40_000) {
             container_create(c, need);
         }
-    }
-    fs::create_dir_all(c.data()).map_err(|e| e.to_string())?;
-    // (a new container volume holds only 'System Volume Information': still a fresh backup)
-    let fresh = fs::read_dir(c.data()).map(|d| d.flatten().all(|e| is_sysname(&e.file_name().to_string_lossy()))).unwrap_or(false);
+    };
     if c.force_raw && fs::read_dir(c.root()).is_ok() {
         let _ = ps(&format!("Write-VolumeCache -DriveLetter {}", c.letter));
     }
@@ -896,7 +992,21 @@ fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
     if mounted {
         say("  mode: mounted volume (Windows filesystem)");
         vol = None;
-        scan_mounted(&c.root(), &mut files, &mut dirs, &mut links, &mut skipped);
+        let box_ready = AtomicBool::new(!want_box);
+        std::thread::scope(|sc| {
+            if want_box {
+                sc.spawn(|| {
+                    make_box();
+                    box_ready.store(true, Relaxed);
+                });
+            }
+            scan_mounted(&c.root(), &mut files, &mut dirs, &mut links, &mut skipped);
+            // while the container is still being made, read small files ahead into the system cache
+            // (the copy then gets them from memory) instead of idling
+            if std::env::var("DS_NO_PREREAD").is_err() {
+                preread(&files, &box_ready);
+            }
+        });
         // two names that differ only in upper/lower case (case-sensitive folder) cannot both be kept
         let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
         files.retain(|f| {
@@ -909,6 +1019,9 @@ fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
         });
     } else {
         say("  mode: RAW exFAT reader (volume is not mountable)");
+        if want_box {
+            make_box();
+        }
         let v = exfat::Vol::open(s.disk, s.part_off).map_err(|e| format!("raw open failed (run as admin): {e}"))?;
         scan_raw(&v, v.root, 0, false, "", &mut files, &mut dirs, &mut skipped);
         vol = Some(v);
@@ -921,7 +1034,10 @@ fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
             c.letter
         ));
     }
-    files.sort_by(|a, b| b.rec.size.cmp(&a.rec.size));
+    fs::create_dir_all(c.data()).map_err(|e| e.to_string())?;
+    // (a new container volume holds only 'System Volume Information': still a fresh backup)
+    let fresh = fs::read_dir(c.data()).map(|d| d.flatten().all(|e| is_sysname(&e.file_name().to_string_lossy()))).unwrap_or(false);
+    copy_order(&mut files, |f| &f.rec);
     let total: u64 = files.iter().map(|f| f.rec.size).sum();
     say(&format!(
         "  found {} files, {} folders, {} links, {:.1} GB; {} unusable entries",
@@ -1001,11 +1117,11 @@ fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
     s.backup_done = true;
     save(c, s)?;
     say(&format!(
-        "  backup OK: {} files, {} links, {:.1} GB in {:.1} min; {} left out{}",
+        "  backup OK: {} files, {} links, {:.1} GB in {:.2} s; {} left out{}",
         s.files.len(),
         s.links.len(),
         gb(s.bytes),
-        t0.elapsed().as_secs_f64() / 60.0,
+        t0.elapsed().as_secs_f64(),
         s.skipped.len(),
         if s.skipped.is_empty() { String::new() } else { format!(" (see {})", list.display()) }
     ));
@@ -1453,7 +1569,7 @@ fn stage_restore(c: &Ctx, s: &mut State) -> Result<(), String> {
         make_dir(&root.join(&d.rel));
     }
     let mut recs = s.files.clone();
-    recs.sort_by(|a, b| b.size.cmp(&a.size));
+    copy_order(&mut recs, |r| r);
     let items: Vec<(Src, FileRec)> = recs.into_iter().map(|r| (Src::Path(c.data().join(&r.rel)), r)).collect();
     let mut fails = copy_all(&items, &root, None, true, fresh, "restore");
     if !fails.is_empty() {
@@ -1556,7 +1672,7 @@ fn stage_restore(c: &Ctx, s: &mut State) -> Result<(), String> {
     }
     s.restore_done = true;
     save(c, s)?;
-    say(&format!("  restore OK: {} files, {} links, {:.1} GB in {:.1} min", s.files.len(), s.links.len(), gb(s.bytes), t0.elapsed().as_secs_f64() / 60.0));
+    say(&format!("  restore OK: {} files, {} links, {:.1} GB in {:.2} s", s.files.len(), s.links.len(), gb(s.bytes), t0.elapsed().as_secs_f64()));
     Ok(())
 }
 
@@ -2267,6 +2383,44 @@ mod rig_tests {
         let secs = t0.elapsed().as_secs_f64();
         println!("RIG copy: {} files {:.2} GB in {secs:.2} s = {:.0} MB/s", items.len(), gb(total), total as f64 / secs / 1e6);
         assert!(fails.is_empty());
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    /// box 22: what bounds the copy - small vs large files of the same bytes, thread count, CPU vs wall.
+    #[test]
+    #[ignore]
+    fn bench_copy_bound() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetProcessTimes(h: isize, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+        }
+        fn cpu() -> f64 {
+            let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+            (k + u) as f64 / 1e7
+        }
+        let top = PathBuf::from(format!("{BASE}\\bound"));
+        let _ = fs::remove_dir_all(&top);
+        // same 1 GiB both ways: 20480 x 50 KiB in 64 folders vs 4 x 256 MiB
+        let small = mk_tree(&top.join("s"), 0, 0, 64, 320, 50 * 1024, false);
+        let large = mk_tree(&top.join("l"), 4, 256 << 20, 0, 0, 0, false);
+        let ths = std::env::var("DS_BOUND_THREADS").unwrap_or("4,8,16,32".into());
+        for th in ths.split(',') {
+            std::env::set_var("DS_THREADS", th);
+            for (name, items, dirs) in [("small", &small, 64), ("large", &large, 0)] {
+                let dst = top.join(format!("d-{name}-{th}"));
+                mk_dirs(&dst, dirs.max(1));
+                let total: u64 = items.iter().map(|i| i.1.size).sum();
+                let (t0, c0) = (Instant::now(), cpu());
+                let fails = copy_all(items, &dst, None, false, true, "bound");
+                let (w, c) = (t0.elapsed().as_secs_f64(), cpu() - c0);
+                println!("BOUND {name} threads={th}: {} files {:.2} GB wall {w:.2} s cpu {c:.2} s = {:.0} MB/s", items.len(), gb(total), total as f64 / w / 1e6);
+                assert!(fails.is_empty());
+                delete_tree(&verbatim(&dst));
+            }
+        }
+        std::env::remove_var("DS_THREADS");
         let _ = fs::remove_dir_all(&top);
     }
 }
