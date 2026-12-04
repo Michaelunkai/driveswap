@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1280,12 +1280,19 @@ fn ventoy_exe() -> Result<PathBuf, String> {
     say("  downloading Ventoy (official GitHub release)...");
     fs::create_dir_all(&tools).map_err(|e| e.to_string())?;
     let zip = tools.join("ventoy-windows.zip");
+    // curl.exe + tar.exe (built into Windows 10/11): ~2 s; PS 5.1 Invoke-WebRequest with its
+    // progress bar took minutes for the same 16 MB zip. PowerShell cmdlets stay as fallback.
     ps(&format!(
-        "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
          $u='https://github.com/ventoy/Ventoy/releases/download/v1.1.18/ventoy-1.1.18-windows.zip'; \
-         try {{ $r=Invoke-RestMethod 'https://api.github.com/repos/ventoy/Ventoy/releases/latest' -Headers @{{'User-Agent'='driveswap'}}; \
+         try {{ $r=Invoke-RestMethod 'https://api.github.com/repos/ventoy/Ventoy/releases/latest' -Headers @{{'User-Agent'='driveswap'}} -TimeoutSec 10; \
                 $a=$r.assets | Where-Object {{ $_.name -like '*windows.zip' }} | Select-Object -First 1; if($a){{$u=$a.browser_download_url}} }} catch {{}}; \
-         Invoke-WebRequest $u -OutFile '{z}' -UseBasicParsing; Expand-Archive '{z}' -DestinationPath '{t}' -Force",
+         $ok=$false; $c=Join-Path $env:SystemRoot 'System32\\curl.exe'; \
+         if (Test-Path $c) {{ & $c -fsSL --retry 3 --connect-timeout 15 -o '{z}' $u; $ok=($LASTEXITCODE -eq 0) }}; \
+         if (-not $ok) {{ Invoke-WebRequest $u -OutFile '{z}' -UseBasicParsing }}; \
+         $ok=$false; $x=Join-Path $env:SystemRoot 'System32\\tar.exe'; \
+         if (Test-Path $x) {{ & $x -xf '{z}' -C '{t}'; $ok=($LASTEXITCODE -eq 0) }}; \
+         if (-not $ok) {{ Expand-Archive '{z}' -DestinationPath '{t}' -Force }}",
         z = zip.display(),
         t = tools.display()
     ))?;
@@ -1315,14 +1322,46 @@ fn ventoy_run(exe: &Path, l: char, args: &[&str]) -> (bool, String) {
 /// chkdsk exit code on <letter>: (0 = clean). NTFS: online scan; others: read-only check.
 fn chkdsk(l: char, s: &State, fix: bool) -> i32 {
     let ntfs = fs_name(s) == "NTFS";
+    if ntfs && fix {
+        online_self_heal(l);
+    }
     let args: Vec<String> = match (ntfs, fix) {
         (true, false) => vec![format!("{l}:"), "/scan".into(), "/perf".into()],
-        // online repair pass: /scan fixes in place what it can while the volume stays mounted
-        // (/spotfix and /f /x would dismount the drive, so they are never used before the backup)
+        // online repair pass (after online_self_heal): /scan fixes in place what it can while the volume stays
+        // mounted (/spotfix and /f /x would dismount the drive, so they are never used before the backup)
         (true, true) => vec![format!("{l}:"), "/scan".into(), "/perf".into()],
         (false, _) => vec![format!("{l}:")],
     };
     Command::new("chkdsk").args(&args).output().map(|o| o.status.code().unwrap_or(-1)).unwrap_or(-1)
+}
+
+/// Extra in-place NTFS repair that never dismounts: switch on NTFS self-healing for the volume (if it was
+/// off), let the pending self-healing repairs (queued by the online scan) finish ('fsutil repair wait',
+/// at most 60 s), then put the old self-healing setting back. Programs keep their open files throughout.
+fn online_self_heal(l: char) {
+    let vol = format!("{l}:");
+    let q = Command::new("fsutil").args(["repair", "query", &vol]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    // "Self healing state on c: is: 0x9" -> the hex value after the last "0x"
+    let old = q.rsplit("0x").next().and_then(|h| u32::from_str_radix(h.trim().trim_end_matches('.').trim(), 16).ok());
+    let changed = matches!(old, Some(v) if v & 1 == 0);
+    if changed {
+        let _ = Command::new("fsutil").args(["repair", "set", &vol, &format!("0x{:x}", old.unwrap_or(0) | 1)]).output();
+    }
+    say("  in-place repair: NTFS self-healing on, waiting for its pending repairs (drive stays mounted)...");
+    if let Ok(mut ch) = Command::new("fsutil").args(["repair", "wait", &vol]).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            if let Ok(Some(_)) = ch.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    if changed {
+        let _ = Command::new("fsutil").args(["repair", "set", &vol, &format!("0x{:x}", old.unwrap_or(0))]).output();
+    }
 }
 
 /// FAST PATH: repair in place instead of copy-everything / format / copy-everything-back.
@@ -1366,6 +1405,21 @@ fn quick_repair(c: &Ctx, s: &State) -> Result<bool, String> {
     if code != 0 {
         say(&format!("  not fixable without dismounting (chkdsk code {code}) — using the full backup/format/restore cycle"));
         return Ok(false);
+    }
+    if ntfs && ntfs_dirty(c.letter) == Some(true) {
+        // healthy but still flagged dirty: 'chkdsk /f' clears the flag in place when it can LOCK the volume
+        // (nothing has a file open on it); it never dismounts: both of its questions (force a dismount?
+        // check at next restart?) are answered N. A held volume keeps the harmless flag.
+        say("  volume still marked dirty: clearing the flag in place (chkdsk /f, only if no program holds the drive)...");
+        let _ = Command::new("cmd")
+            .args(["/c", &format!("(echo N& echo N)| chkdsk {}: /f", c.letter)])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match ntfs_dirty(c.letter) {
+            Some(false) => say("  dirty flag cleared in place (drive stayed mounted)"),
+            _ => say("  a program holds the drive open, so the flag stays (data is verified healthy; no dismount done)"),
+        }
     }
     say(&format!("  filesystem healthy ({:.0} s)", t0.elapsed().as_secs_f64()));
     if s.ventoy {
