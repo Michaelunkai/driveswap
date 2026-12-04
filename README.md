@@ -26,7 +26,7 @@ hardware allows, without losing a single healthy file.
 | **1 · Backup** | Copies every file and folder to `C:\DriveSwap\<L>\data` with 16 parallel threads and 16 MB buffers (biggest files first). Files and folders that are **corrupted / unreadable are skipped** and listed in `skipped.txt`. If Windows cannot even mount the volume, the built-in **raw exFAT reader** reads it straight from the disk. The backup is verified before anything else happens. |
 | **2 · Format** | Re-creates the file system with the **same type, label and cluster size** (10 s abort window unless `--yes`). Refuses to run unless step 1 is verified. |
 | **2b · Ventoy** | If the drive was a [Ventoy](https://www.ventoy.net) drive (label `Ventoy` / `VTOYEFI` partition) or you pass `--ventoy`, the latest official Ventoy is downloaded once and installed (`/U` update, falling back to a fresh `/I` install). A Ventoy failure never blocks the restore. |
-| **3 · Restore** | Copies everything back with the original **timestamps and attributes** (hidden / read-only / system), recreating empty folders too, then verifies size + time of every file (`--verify` adds a full BLAKE3 content check). |
+| **3 · Restore** | Copies everything back with the original **timestamps and attributes** (hidden / read-only / system), recreating empty folders too, then verifies size + time of every file (`--verify` adds a full BLAKE3 content check). Files that a running program changes or deletes after the restore wrote them are listed in `<L>:\driveswap_changed_after_restore.txt` on the drive, not reported as restore errors. |
 | **4 · Cleanup** | The backup is kept inside one growable container file (`C:\DriveSwap\<L>\data.vhdx`, mounted on the `data` folder), so cleanup is detach + delete one file: about a second at any size, with live progress. Plain-folder fallback if the container cannot be made. Refuses unless the restore was verified. |
 
 ### Force-start at any stage
@@ -97,7 +97,7 @@ Re-running after the backup is done skips straight to the format.
 - exFAT stores times on a **2-second grid**, so a timestamp can come back up to 2 s later than the original. File *content* is byte-identical.
 - Raw rescue mode supports **exFAT** volumes. NTFS / FAT32 drives must be mountable.
 - Creation / access times are not preserved, only last-write time and attributes.
-- NTFS extras are not carried over: permissions (ACLs), alternate data streams, hard-link sharing (each name becomes its own copy), compression/sparse flags.
+- Alternate data streams (e.g. `Zone.Identifier`) are carried over with each file. NTFS extras that are not: permissions (ACLs), hard-link sharing (each name becomes its own copy), compression/sparse flags.
 - The Ventoy step needs internet the first time (downloads the official release from GitHub) and a drive layout Ventoy accepts.
 - Make sure `C:` has free space for the data you want to keep (checked up front).
 

@@ -26,6 +26,55 @@ extern "system" {
     fn DeviceIoControl(h: isize, code: u32, inp: *const u8, in_len: u32, out: *mut u8, out_len: u32, ret: *mut u32, ov: *mut u8) -> i32;
     fn GetCurrentProcess() -> isize;
     fn CopyFileExW(src: *const u16, dst: *const u16, prog: *const u8, data: *const u8, cancel: *const i32, flags: u32) -> i32;
+    fn GetFileInformationByHandleEx(h: isize, class: i32, info: *mut u8, size: u32) -> i32;
+}
+
+/// Named data streams of an already-open file (e.g. ":Zone.Identifier"), without the main "::$DATA".
+/// One query on the handle the copy already holds (FileStreamInfo): no second open of the file.
+fn named_streams_h(h: isize) -> Vec<String> {
+    // FILE_STREAM_INFO entries: NextEntryOffset u32, StreamNameLength u32 (bytes), StreamSize i64,
+    // StreamAllocationSize i64, StreamName WCHAR[]
+    let mut buf = vec![0u64; 8192];
+    let mut out = vec![];
+    if unsafe { GetFileInformationByHandleEx(h, 7, buf.as_mut_ptr() as *mut u8, 65536) } == 0 {
+        return out;
+    }
+    let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, 65536) };
+    let mut off = 0usize;
+    loop {
+        if off + 24 > b.len() {
+            break;
+        }
+        let next = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
+        let nlen = u32::from_le_bytes([b[off + 4], b[off + 5], b[off + 6], b[off + 7]]) as usize;
+        if off + 24 + nlen > b.len() {
+            break;
+        }
+        let w: Vec<u16> = b[off + 24..off + 24 + nlen].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let s = String::from_utf16_lossy(&w);
+        if s != "::$DATA" && s.ends_with(":$DATA") {
+            out.push(s[..s.len() - 6].to_string());
+        }
+        if next == 0 {
+            break;
+        }
+        off += next;
+    }
+    out
+}
+
+/// Copy the given named data streams of `src` onto `dst` (same names). Best effort: a target that has no
+/// streams (FAT32/exFAT) just keeps the main data.
+fn copy_streams(src: &Path, dst: &Path, names: &[String]) {
+    for s in names {
+        let mut a = src.as_os_str().to_owned();
+        a.push(s);
+        let mut b = dst.as_os_str().to_owned();
+        b.push(s);
+        if let Ok(d) = fs::read(Path::new(&a)) {
+            let _ = fs::write(Path::new(&b), d);
+        }
+    }
 }
 #[link(name = "advapi32")]
 extern "system" {
@@ -616,6 +665,7 @@ fn copy_file(src: &Src, vol: Option<&exfat::Vol>, size: u64, dst: &Path, prog: &
         if !small {
             let _ = out.set_len(size);
         }
+        let mut streams: Vec<String> = vec![];
         match src {
             Src::Path(p) => {
                 let mut buf = vec![0u8; (size as usize).min(CHUNK).max(1)];
@@ -629,6 +679,7 @@ fn copy_file(src: &Src, vol: Option<&exfat::Vol>, size: u64, dst: &Path, prog: &
                     left -= n as u64;
                     prog.bytes.fetch_add(n as u64, Relaxed);
                 }
+                streams = named_streams_h(f.as_raw_handle() as isize);
             }
             Src::Raw { fc, nofat } => {
                 let mut buf = vec![0u8; CHUNK];
@@ -653,6 +704,12 @@ fn copy_file(src: &Src, vol: Option<&exfat::Vol>, size: u64, dst: &Path, prog: &
             }
         }
         out.flush()?;
+        // named data streams (Zone.Identifier "downloaded from the internet" marks etc.) go along, before the time is set
+        if !streams.is_empty() {
+            if let Src::Path(p) = src {
+                copy_streams(p, &target, &streams);
+            }
+        }
         // time (+ attributes for small files) on the SAME handle: no reopen
         set_basic(out.as_raw_handle() as isize, rec.mtime, rec.mtime_ns, if small && apply_attrs { rec.attrs } else { u32::MAX });
         Ok(())
@@ -1568,12 +1625,18 @@ fn hash_file(p: &Path) -> io::Result<[u8; 32]> {
 
 /// True when `dst` is at least `rec.size` long, was modified after the restore wrote it (newer than
 /// the backed-up time) and its first `rec.size` bytes equal the backup copy `src`.
-fn changed_after_restore(dst: &Path, src: &Path, rec: &FileRec) -> bool {
+/// Also true when a running program rewrote the file completely after the restore began (its time is
+/// newer than the restore start and not the backed-up time) or deleted it again after it was restored.
+fn changed_after_restore(dst: &Path, src: &Path, rec: &FileRec, since: i64) -> bool {
     let md = match fs::symlink_metadata(dst) {
         Ok(m) if m.is_file() => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
         _ => return false,
     };
     let (mt, _) = md.modified().map(unix_of).unwrap_or((0, 0));
+    if mt + 2 >= since && (mt - rec.mtime).abs() > 2 {
+        return true;
+    }
     if md.len() < rec.size || mt + 2 < rec.mtime {
         return false;
     }
@@ -1636,8 +1699,19 @@ fn stage_restore(c: &Ctx, s: &mut State) -> Result<(), String> {
         return Err("format stage not complete".into());
     }
     let t0 = Instant::now();
+    let since = unix_of(SystemTime::now()).0;
     let root = c.root();
     wait_mounted(c, 30)?;
+    // right after a (re)format the letter can answer before the new file system takes writes: wait until a
+    // folder can really be made on it, so no file of the restore meets a missing path
+    let probe = root.join(".driveswap_probe");
+    for _ in 0..300 {
+        if fs::create_dir(&probe).is_ok() || probe.is_dir() {
+            let _ = fs::remove_dir(&probe);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // nothing on the drive yet (first attempt)? then no file can exist already: skip those lookups
     let fresh = fs::read_dir(&root).map(|rd| rd.flatten().all(|e| is_sysname(&e.file_name().to_string_lossy()))).unwrap_or(false);
     for d in &s.dirs {
@@ -1650,6 +1724,15 @@ fn stage_restore(c: &Ctx, s: &mut State) -> Result<(), String> {
     if !fails.is_empty() {
         // one more go for the few that failed (e.g. a scanner briefly holding a new file)
         std::thread::sleep(Duration::from_millis(1500));
+        // folders that could not be made the first time (drive still settling) are made now
+        for d in &s.dirs {
+            make_dir(&root.join(&d.rel));
+        }
+        for &(i, _) in &fails {
+            if let Some(p) = root.join(&items[i].1.rel).parent() {
+                make_dir(p);
+            }
+        }
         let again: Vec<usize> = fails.iter().map(|f| f.0).collect();
         let sub: Vec<(Src, FileRec)> = again.iter().map(|&i| items[i].clone()).collect();
         fails = copy_all(&sub, &root, None, true, false, "retry").into_iter().map(|(j, e)| (again[j], e)).collect();
@@ -1704,17 +1787,19 @@ fn stage_restore(c: &Ctx, s: &mut State) -> Result<(), String> {
         let by_rel: std::collections::HashMap<&str, &FileRec> = s.files.iter().map(|r| (r.rel.as_str(), r)).collect();
         let mut real = vec![];
         for rel in bad {
-            let ok = by_rel.get(rel.as_str()).map(|r| changed_after_restore(&root.join(&r.rel), &c.data().join(&r.rel), r)).unwrap_or(false);
+            let ok = by_rel.get(rel.as_str()).map(|r| changed_after_restore(&root.join(&r.rel), &c.data().join(&r.rel), r, since)).unwrap_or(false);
             if ok { touched.push(rel) } else { real.push(rel) }
         }
         bad = real;
     }
     if !touched.is_empty() {
-        let _ = fs::write(c.work.join("changed_after_restore.txt"), touched.join("\n"));
+        // the list goes on the drive itself (like driveswap_skipped.txt): the work folder on C: is deleted at cleanup
+        let list = c.root().join("driveswap_changed_after_restore.txt");
+        let _ = fs::write(&list, touched.join("\n"));
         say(&format!(
-            "  NOTE: {} files were modified by a running program right after the restore (content up to the backed-up size is identical; list: {})",
+            "  NOTE: {} files were changed or removed by a running program after the restore had written them (not a restore error; list: {})",
             touched.len(),
-            c.work.join("changed_after_restore.txt").display()
+            list.display().to_string().trim_start_matches(r"\\?\")
         ));
     }
     let touched_set: std::collections::HashSet<String> = touched.into_iter().collect();
@@ -1842,8 +1927,11 @@ fn delete_tree(root: &Path) {
             e += 1;
         }
         let level = &dirs[k..e];
+        // empty folders: POSIX delete too, so the name is gone at once even while a scanner still has it open
         run_pool(level.len(), |i| {
-            let _ = fs::remove_dir(&level[i].1);
+            if !fast_delete(&level[i].1) {
+                let _ = fs::remove_dir(&level[i].1);
+            }
         });
         k = e;
     }
