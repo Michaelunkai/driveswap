@@ -849,6 +849,25 @@ fn container_detach(c: &Ctx) {
     );
 }
 
+/// Count directory entries under `root`, stopping at `cap` (fast: stops early on big drives).
+fn count_upto(root: &Path, cap: usize) -> usize {
+    let mut n = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            n += 1;
+            if n >= cap {
+                return n;
+            }
+            if e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
+                stack.push(e.path());
+            }
+        }
+    }
+    n
+}
+
 fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
     say("\n[1/5] BACKUP  drive -> C: (corrupted files are skipped)");
     let t0 = Instant::now();
@@ -856,7 +875,9 @@ fn stage_backup(c: &Ctx, s: &mut State) -> Result<(), String> {
         // used space of the drive = upper bound of what is copied
         let drive = PathBuf::from(format!("{}:\\", c.letter));
         let need = capacity(&drive).saturating_sub(free_space(&drive));
-        if need > 0 {
+        // the container costs ~15 s to make: only worth it when deleting loose files would take longer
+        // than that (MEASURED: 20,000 files 0.7 s, 100,000 files 16 s) - big or many-file drives only
+        if need > 0 && (need >= 8 << 30 || count_upto(&drive, 40_000) >= 40_000) {
             container_create(c, need);
         }
     }
@@ -1052,7 +1073,8 @@ fn do_format(c: &Ctx, s: &State) -> Result<(), String> {
     }
     if !is_ok {
         say(&format!("  diskpart did not format ({}), using format.com", out.trim().lines().last().unwrap_or("")));
-        let a = if s.cluster >= 1024 { format!(" /A:{}K", s.cluster / 1024) } else { String::new() };
+        // format.com takes 512..8192 in bytes and only 16K/32K/64K.. with a K ("/A:4K" = "Invalid parameter")
+        let a = if s.cluster >= 16384 { format!(" /A:{}K", s.cluster / 1024) } else if s.cluster >= 512 { format!(" /A:{}", s.cluster) } else { String::new() };
         let o = Command::new("cmd").args(["/c", &format!("echo.| format {l}: /FS:{fsn} /Q /X /Y /V:{}{a}", s.label)]).output().map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("format failed: {}", String::from_utf8_lossy(&o.stdout)));
@@ -1200,16 +1222,30 @@ fn quick_repair(c: &Ctx, s: &State) -> Result<bool, String> {
         if t.contains("not dirty") { Some(false) } else if t.contains("dirty") { Some(true) } else { None }
     };
     let flag = ntfs_dirty(c.letter);
+    let ntfs = fs_name(s) == "NTFS";
+    // read-only full check of the mounted volume (plain 'chkdsk L:' never changes or dismounts anything);
+    // it is the judge of REAL corruption: 'chkdsk /scan' also answers 13 ("must be fixed offline") for a
+    // volume that is merely marked dirty, which is no reason for a backup/format/restore cycle
+    let readonly_check = |l: char| -> i32 { Command::new("chkdsk").arg(format!("{l}:")).output().map(|o| o.status.code().unwrap_or(-1)).unwrap_or(-1) };
     // always a real scan first, on the MOUNTED drive (chkdsk /scan on NTFS = online scan that also self-heals
     // what it can; plain chkdsk on exFAT/FAT = read-only check). Nothing here dismounts the drive.
     let mut code = chkdsk(c.letter, s, false);
-    if flag == Some(true) && code == 0 {
+    if code != 0 && ntfs && flag == Some(true) && readonly_check(c.letter) == 0 {
+        say(&format!("  volume is marked dirty (online scan code {code}), but the full read-only check found no corruption — no repair needed"));
+        code = 0;
+    } else if flag == Some(true) && code == 0 {
         say("  volume was marked dirty; online scan found no errors");
     }
     if code != 0 {
-        say(&format!("  errors found (chkdsk code {code}), repairing in place without dismounting..."));
+        say(&format!("  errors found (chkdsk code {code}), repairing in place without dismounting (chkdsk /scan online self-heal)..."));
         chkdsk(c.letter, s, true);
         code = chkdsk(c.letter, s, false);
+        if code != 0 && ntfs && readonly_check(c.letter) == 0 {
+            say("  repaired in place: the full read-only check now finds no corruption");
+            code = 0;
+        } else if code == 0 {
+            say("  repaired in place by the online scan");
+        }
     }
     if code != 0 {
         say(&format!("  not fixable without dismounting (chkdsk code {code}) — using the full backup/format/restore cycle"));
@@ -1279,11 +1315,16 @@ fn stage_ventoy(c: &Ctx, s: &mut State) -> Result<(), String> {
         }
     }
     // The install may re-create partitions: make sure the big partition is again <letter>: and labelled Ventoy
-    std::thread::sleep(Duration::from_secs(3));
-    if fs::read_dir(c.root()).is_err() {
-        // the data partition (Ventoy puts it first) lost its letter: give it back with diskpart (no WMI)
+    // Windows often auto-mounts the re-created partition under ANOTHER letter (seen: R: came back as D:):
+    // drop whatever letter it got and give it <letter>: back with diskpart (no WMI); retried for ~20 s
+    for i in 0..10 {
+        std::thread::sleep(Duration::from_secs(if i == 0 { 3 } else { 2 }));
+        if fs::read_dir(c.root()).is_ok() {
+            break;
+        }
         let dp = c.work.join("letter.dp");
-        let _ = fs::write(&dp, format!("select disk {}\r\nselect partition 1\r\nassign letter={l}\r\n", s.disk));
+        let _ = fs::create_dir_all(&c.work);
+        let _ = fs::write(&dp, format!("rescan\r\nselect disk {}\r\nselect partition 1\r\nremove all noerr\r\nassign letter={l} noerr\r\n", s.disk));
         let _ = Command::new("diskpart").arg("/s").arg(&dp).output();
     }
     wait_mounted(c, 30)?;
@@ -1297,7 +1338,7 @@ fn stage_ventoy(c: &Ctx, s: &mut State) -> Result<(), String> {
         let now = disk::vol_info(l).unwrap_or_default();
         let same = now.fs.eq_ignore_ascii_case(fs_name(s)) && (s.cluster == 0 || now.cluster == s.cluster);
         if !same {
-            say(&format!("  Ventoy left the drive as {} — formatting it back to {}", now.fs, fs_name(s)));
+            say(&format!("  Ventoy left the drive as {} ({} B clusters) — formatting it back to {} ({} B clusters)", now.fs, now.cluster, fs_name(s), s.cluster));
             do_format(c, s)?;
         }
     }
@@ -1843,7 +1884,11 @@ fn real_main() -> Result<(), String> {
         }
     }
     if letters.len() == 1 {
-        return run_drive(letters[0], work, &args, from);
+        let r = run_drive(letters[0], work, &args, from);
+        if r.is_ok() {
+            tidy_c();
+        }
+        return r;
     }
     say(&format!("driveswap: {} drives queued: {}", letters.len(), letters.iter().map(|l| format!("{l}:")).collect::<Vec<_>>().join(" -> ")));
     let tall = Instant::now();
@@ -1870,7 +1915,27 @@ fn real_main() -> Result<(), String> {
     if bad > 0 {
         Err(format!("{bad} of {} drives did not finish", results.len()))
     } else {
+        tidy_c();
         Ok(())
+    }
+}
+
+/// After a successful run nothing of driveswap stays on C:: the downloaded Ventoy tools and the empty
+/// C:\DriveSwap folder go too. Kept as long as any drive still has a work folder (saved progress / backup).
+fn tidy_c() {
+    let root = Path::new("C:\\DriveSwap");
+    if !root.exists() {
+        return;
+    }
+    let busy = fs::read_dir(root).map(|rd| rd.flatten().any(|e| !e.file_name().eq_ignore_ascii_case("tools"))).unwrap_or(true);
+    if busy {
+        return;
+    }
+    let t0 = Instant::now();
+    let _ = fs::remove_dir_all(root.join("tools"));
+    let _ = fs::remove_dir(root);
+    if !root.exists() {
+        say(&format!("  removed {} (downloaded tools) in {:.1} s — nothing of driveswap is left on C:", root.display(), t0.elapsed().as_secs_f64()));
     }
 }
 
@@ -2012,14 +2077,8 @@ fn main() {
         let mut s = String::new();
         let _ = io::stdin().read_line(&mut s);
     }
-    use std::os::windows::process::CommandExt;
-    if r.is_ok() && !std::env::args().any(|a| a == "--stop-after" || a == "--status" || a == "--reset" || a == "--keep-c") {
-        // leave 0 files on C: — detached, waits for this exe to exit, then removes the whole C:\DriveSwap tree
-        let _ = Command::new("cmd")
-            .args(["/c", "ping -n 3 127.0.0.1 >nul & rmdir /s /q C:\\DriveSwap"])
-            .creation_flags(0x0800_0008)
-            .spawn();
-    }
+    // (C:\DriveSwap is tidied by tidy_c() after a successful run: only the downloaded tools and the empty
+    // folder go; a work folder of another drive that still holds its backup is never touched)
     std::process::exit(if r.is_ok() { 0 } else { 1 });
 }
 
