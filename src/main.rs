@@ -1988,6 +1988,15 @@ fn real_main() -> Result<(), String> {
                 a.extend(letters.iter().map(|l| l.to_string()));
             }
             let st = Command::new(&to).args(&a).current_dir("C:\\").status().map_err(|e| format!("cannot start {}: {e}", to.display()))?;
+            // the copy is only a launcher: remove it (its handle is released once the child has exited), then
+            // let tidy_c drop the empty C:\DriveSwap so a finished run leaves nothing on C:
+            for _ in 0..20 {
+                if fs::remove_dir_all(&bin).is_ok() || !bin.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            tidy_c();
             std::process::exit(st.code().unwrap_or(1));
         }
     }
@@ -2043,12 +2052,16 @@ fn tidy_c() {
     if !root.exists() {
         return;
     }
-    let busy = fs::read_dir(root).map(|rd| rd.flatten().any(|e| !e.file_name().eq_ignore_ascii_case("tools"))).unwrap_or(true);
+    // "tools" (downloaded Ventoy) and "bin" (launcher copy) are disposable; any other entry is a drive's saved work
+    let busy = fs::read_dir(root)
+        .map(|rd| rd.flatten().any(|e| !e.file_name().eq_ignore_ascii_case("tools") && !e.file_name().eq_ignore_ascii_case("bin")))
+        .unwrap_or(true);
     if busy {
         return;
     }
     let t0 = Instant::now();
     let _ = fs::remove_dir_all(root.join("tools"));
+    let _ = fs::remove_dir_all(root.join("bin"));
     let _ = fs::remove_dir(root);
     if !root.exists() {
         say(&format!("  removed {} (downloaded tools) in {:.1} s — nothing of driveswap is left on C:", root.display(), t0.elapsed().as_secs_f64()));
